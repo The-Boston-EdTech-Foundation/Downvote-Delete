@@ -17,6 +17,27 @@ export function getNextCheckDelayMinutes(
   return backoffMinutesByCheckCount[checkCount] ?? 20;
 }
 
+const FINAL_CHECK_LEAD_MS = 60 * 1000;
+
+/**
+ * Like getNextCheckRunAt, but pulls a check that would land after the tracking
+ * window back to just before it closes. Expired posts are never actioned, so
+ * votes received since the previous check would otherwise be ignored.
+ */
+export function getNextTrackedCheckRunAt(args: {
+  checkCount: number;
+  now: number;
+  cadence: TrackingCadence;
+  trackingExpiresAt: number;
+}): Date {
+  const runAt = getNextCheckRunAt(args.checkCount, args.now, args.cadence);
+  const finalCheckAt = args.trackingExpiresAt - FINAL_CHECK_LEAD_MS;
+
+  return args.now < finalCheckAt && runAt.getTime() > finalCheckAt
+    ? new Date(finalCheckAt)
+    : runAt;
+}
+
 export function getNextCheckRunAt(
   checkCount: number,
   now = Date.now(),

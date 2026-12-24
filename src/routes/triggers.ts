@@ -8,6 +8,7 @@ import {
   scheduleInitialPostCheck,
 } from '../core/scheduling';
 import {
+  MODERATOR_IGNORE,
   normalizeSettings,
   summarizeSubredditSettingsShapes,
   type DownvoteDeleteSettings,
@@ -22,7 +23,13 @@ function getPostId(input: OnPostSubmitRequest): string | undefined {
 }
 
 function getPostCreatedAt(input: OnPostSubmitRequest, now: number): number {
-  return input.post?.createdAt ? input.post.createdAt * 1000 : now;
+  const createdAt = input.post?.createdAt;
+  if (!createdAt) {
+    return now;
+  }
+
+  // The payload type does not document its unit; accept seconds or milliseconds.
+  return createdAt < 100_000_000_000 ? createdAt * 1000 : createdAt;
 }
 
 async function isModeratorPost(args: {
@@ -130,7 +137,20 @@ triggers.post('/on-post-submit', async (c) => {
       return c.json<TriggerResponse>({}, 200);
     }
 
-    const moderatorPost = await isModeratorPost({ authorName, subredditName });
+    let moderatorPost = false;
+    if (currentSettings.moderatorPostHandling === MODERATOR_IGNORE) {
+      try {
+        moderatorPost = await isModeratorPost({ authorName, subredditName });
+      } catch (err: unknown) {
+        // Authorship is checked again before any action, so a failed lookup
+        // must not leave the post untracked.
+        logError(
+          'Moderator lookup failed; tracking the post and rechecking before any action.',
+          { postId, subredditName, authorName },
+          err
+        );
+      }
+    }
 
     if (
       !shouldTrackNewPost({

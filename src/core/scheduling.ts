@@ -23,6 +23,7 @@ export type CheckWatchedPostData = {
   kind?: 'check' | 'action_recovery';
   runToken?: string;
   actionAttemptId?: string;
+  storageRetryCount?: number;
 };
 
 type SchedulingDependencies = {

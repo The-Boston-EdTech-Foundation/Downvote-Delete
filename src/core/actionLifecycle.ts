@@ -11,8 +11,14 @@ export function resolveActionRecovery(
   record: TrackedPost,
   snapshot?: Partial<Pick<PostSnapshot, 'removed' | 'filtered' | 'spam'>>
 ): ActionRecoveryResolution {
+  // These phases are persisted before the removal API is called, so a post that
+  // is removed now was removed by someone else.
+  const removalNeverAttempted =
+    record.actionPhase === 'action_pending' ||
+    record.actionPhase === 'lock_attempted';
   const snapshotConfirmsApplied =
     (record.attemptedAction === 'remove' &&
+      !removalNeverAttempted &&
       Boolean(snapshot?.removed || snapshot?.spam)) ||
     (record.attemptedAction === 'filter' &&
       Boolean(snapshot?.filtered || snapshot?.removed));
