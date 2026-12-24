@@ -20,7 +20,11 @@ import {
   type ModerationActionResult,
 } from '../core/actions';
 import { resolveActionRecovery } from '../core/actionLifecycle';
-import { getNextCheckDelayMinutes, getNextCheckRunAt } from '../core/backoff';
+import {
+  getNextCheckDelayMinutes,
+  getNextCheckRunAt,
+  getNextTrackedCheckRunAt,
+} from '../core/backoff';
 import {
   decideTrackedPostCheck,
   getNegativeDecisionScore,
@@ -92,6 +96,38 @@ const executionSuccessorClaimKey = (executionLock: string): string =>
   `${executionLock}:successor-claim`;
 const EXECUTION_LOCK_TTL_MS = 5 * 60 * 1000;
 const EXECUTION_SUCCESSOR_DELAY_MS = EXECUTION_LOCK_TTL_MS + 5_000;
+const FAILED_RUN_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_STORAGE_RETRIES = 12;
+
+/**
+ * Requeues a run when Redis is unavailable, so locks and markers cannot be used
+ * to deduplicate. Callers must answer 200 when this returns true: a platform
+ * retry on top of the queued job would multiply jobs during an outage.
+ */
+async function scheduleStorageRetry(
+  data: CheckWatchedPostData,
+  cause: unknown
+): Promise<boolean> {
+  const storageRetryCount = (data.storageRetryCount ?? 0) + 1;
+  const context = { postId: data.postId, storageRetryCount };
+  logError('Redis was unavailable for a scheduled run.', context, cause);
+  if (storageRetryCount > MAX_STORAGE_RETRIES) {
+    logError('Storage retries exhausted for a scheduled run.', context);
+    return false;
+  }
+
+  try {
+    await scheduler.runJob({
+      name: CHECK_WATCHED_POST_TASK,
+      data: { ...data, storageRetryCount },
+      runAt: new Date(Date.now() + EXECUTION_SUCCESSOR_DELAY_MS),
+    });
+    return true;
+  } catch (err: unknown) {
+    logError('Could not queue a storage retry.', context, err);
+    return false;
+  }
+}
 
 async function ensureExecutionSuccessor(args: {
   executionLock: string;
@@ -119,13 +155,15 @@ async function ensureExecutionSuccessor(args: {
       data: args.data,
       runAt: new Date(now + EXECUTION_SUCCESSOR_DELAY_MS),
     });
+    // The marker must be gone when the successor runs, or a failing successor
+    // could not schedule another one.
     await redis.set(markerKey, jobId, {
-      expiration: new Date(now + 15 * 60 * 1000),
+      expiration: new Date(now + EXECUTION_LOCK_TTL_MS),
     });
     return true;
   } catch (err: unknown) {
     logError(
-      'Could not schedule a durable successor after execution-lock contention.',
+      'Could not schedule a durable successor for a scheduled check.',
       { executionLock: args.executionLock },
       err
     );
@@ -552,6 +590,8 @@ function mergeFreshActionFields(
     ...latestRecord,
     status: latestRecord.status,
   };
+  // Set only by an earlier failed check; this one succeeded.
+  delete actionRecord.errorMessage;
 
   if (recordForAction.trackingMode) {
     actionRecord.trackingMode = recordForAction.trackingMode;
@@ -751,8 +791,13 @@ async function markErrorAndReschedule(
 
   const nextCheckCount = record.checkCount + 1;
   const cadence = record.trackingMode === 'advanced' ? 'advanced' : 'normal';
-  const nextRunAt = getNextCheckRunAt(nextCheckCount, now, cadence);
-  const nextDelayMinutes = getNextCheckDelayMinutes(nextCheckCount, cadence);
+  const nextRunAt = getNextTrackedCheckRunAt({
+    checkCount: nextCheckCount,
+    now,
+    cadence,
+    trackingExpiresAt: record.trackingExpiresAt,
+  });
+  const nextDelayMinutes = (nextRunAt.getTime() - now) / 60_000;
   const updatedRecord = await schedulePostCheck({
     record: {
       ...record,
@@ -929,7 +974,9 @@ async function recoverActionAttempt(
         : 'confirmed_applied'
       : knownFailure
         ? 'confirmed_failed'
-        : 'confirmed_unremoved',
+        : recoverySnapshot?.removed || recoverySnapshot?.spam
+          ? 'removed_by_other'
+          : 'confirmed_unremoved',
     updatedAt: completedAt,
   };
   if (!knownFailure && !confirmedApplied) {
@@ -1024,6 +1071,64 @@ async function recoverActionAttempt(
   }
 }
 
+/**
+ * Devvit does not document redelivery of failed jobs, so a failed run queues
+ * its own successor. Retries are bounded; after that the record is closed with
+ * whatever outcome is already known. Returns true when the run was requeued
+ * without deduplication, in which case the caller must answer 200.
+ */
+async function handleFailedRun(args: {
+  postId: string;
+  executionLock: string;
+  data: CheckWatchedPostData;
+}): Promise<boolean> {
+  let record: TrackedPost | null;
+  try {
+    record = await loadTrackedPost(args.postId);
+  } catch (err: unknown) {
+    return scheduleStorageRetry(args.data, err);
+  }
+  if (!record) {
+    return false;
+  }
+
+  try {
+    const now = Date.now();
+    const retryBase =
+      record.status === 'actioning'
+        ? (record.actionStartedAt ?? record.updatedAt)
+        : record.trackingExpiresAt;
+    if (now < retryBase + FAILED_RUN_RETRY_WINDOW_MS) {
+      await ensureExecutionSuccessor(args);
+      return false;
+    }
+
+    logWarn('Giving up on a scheduled run that keeps failing.', {
+      postId: args.postId,
+      status: record.status,
+    });
+    if (record.status === 'actioning') {
+      const known = resolveActionRecovery(record);
+      await stopTracking(
+        record,
+        known.status,
+        now,
+        'recovery_retries_exhausted',
+        known.confirmedApplied ? record.attemptedAction : undefined
+      );
+    } else {
+      await stopTracking(record, 'error', now, 'check_retries_exhausted');
+    }
+  } catch (err: unknown) {
+    logError(
+      'Could not queue a retry for a failed scheduled run.',
+      { postId: args.postId },
+      err
+    );
+  }
+  return false;
+}
+
 async function isCurrentModeratorAuthor(record: TrackedPost): Promise<boolean> {
   if (!record.authorName) {
     throw new Error('author_identity_unresolved');
@@ -1053,6 +1158,25 @@ async function actionTrackedPost(args: {
   actionReason: string;
   stopReason: string;
 }): Promise<void> {
+  // Check before taking the action lock: the lock is only released by expiry, so
+  // a failed lookup while holding it would block the next retries.
+  if (args.recordForAction.moderatorPostHandling === MODERATOR_IGNORE) {
+    if (await isCurrentModeratorAuthor(args.recordForAction)) {
+      const result = await stopTracking(
+        args.recordForAction,
+        'stopped_invalid',
+        Date.now(),
+        'moderator_author_ignored'
+      );
+      if (result.status === 'retry_required') {
+        throw new FinalizationRetryError(
+          'Moderator exclusion finalization requires retry.'
+        );
+      }
+      return;
+    }
+  }
+
   logInfo('Attempting Redis action lock.', {
     postId: args.postId,
     actionLockKey: actionLockKey(args.postId),
@@ -1120,22 +1244,6 @@ async function actionTrackedPost(args: {
     actionRecord.authorName = fetchedAuthorName;
   }
 
-  if (actionRecord.moderatorPostHandling === MODERATOR_IGNORE) {
-    if (await isCurrentModeratorAuthor(actionRecord)) {
-      const result = await stopTracking(
-        actionRecord,
-        'stopped_invalid',
-        Date.now(),
-        'moderator_author_ignored'
-      );
-      if (result.status === 'retry_required') {
-        throw new FinalizationRetryError(
-          'Moderator exclusion finalization requires retry.'
-        );
-      }
-      return;
-    }
-  }
   const actionAttemptId = randomUUID();
   const actionStartedAt = Date.now();
   const actioningRecord: TrackedPost = {
@@ -1222,6 +1330,9 @@ async function actionTrackedPost(args: {
         postLink,
         record: preparedRecord,
         persist: async (record) => {
+          // Keep the latest stage even if this write or a later read fails, so
+          // the error handler never stores an earlier stage over it.
+          preparedRecord = record;
           await redis.set(
             watchKey(record.postId),
             serializeTrackedPost(record)
@@ -1585,7 +1696,13 @@ scheduledJobs.post('/check-watched-post', async (c) => {
     return c.json<TaskResponse>({}, 200);
   }
 
-  const initialRecord = await loadTrackedPost(postId);
+  let initialRecord: TrackedPost | null;
+  try {
+    initialRecord = await loadTrackedPost(postId);
+  } catch (err: unknown) {
+    const requeued = await scheduleStorageRetry(task.data ?? { postId }, err);
+    return c.json<TaskResponse>({}, requeued ? 200 : 500);
+  }
   if (!initialRecord) {
     logInfo('Scheduled check exited because no tracking record exists.', {
       postId,
@@ -1639,14 +1756,16 @@ scheduledJobs.post('/check-watched-post', async (c) => {
     `legacy-${isRecoveryTask ? 'recovery' : initialRecord.checkCount}`;
   const executionLock = checkExecutionLockKey(postId, executionToken);
   const executionLockOwner = randomUUID();
-  const executionLockWasSet = await redis.set(
-    executionLock,
-    executionLockOwner,
-    {
+  let executionLockWasSet: string;
+  try {
+    executionLockWasSet = await redis.set(executionLock, executionLockOwner, {
       nx: true,
       expiration: new Date(Date.now() + EXECUTION_LOCK_TTL_MS),
-    }
-  );
+    });
+  } catch (err: unknown) {
+    const requeued = await scheduleStorageRetry(task.data ?? { postId }, err);
+    return c.json<TaskResponse>({}, requeued ? 200 : 500);
+  }
   if (executionLockWasSet !== 'OK') {
     const successorKnown = await ensureExecutionSuccessor({
       executionLock,
@@ -1741,6 +1860,9 @@ scheduledJobs.post('/check-watched-post', async (c) => {
         );
         return c.json<TaskResponse>({}, 200);
       }
+
+      // The fetch recovered, so an earlier check's error no longer applies.
+      delete activeRecord.errorMessage;
 
       if (
         !activeRecord.authorName &&
@@ -1910,11 +2032,13 @@ scheduledJobs.post('/check-watched-post', async (c) => {
       }
 
       const nextCadence = advancedTracking ? 'advanced' : 'normal';
-      const nextDelayMinutes = getNextCheckDelayMinutes(
-        nextCheckCount,
-        nextCadence
-      );
-      const nextRunAt = getNextCheckRunAt(nextCheckCount, now, nextCadence);
+      const nextRunAt = getNextTrackedCheckRunAt({
+        checkCount: nextCheckCount,
+        now,
+        cadence: nextCadence,
+        trackingExpiresAt: recordForNextCheck.trackingExpiresAt,
+      });
+      const nextDelayMinutes = (nextRunAt.getTime() - now) / 60_000;
       logInfo('Decision: reschedule because no terminal condition was met.', {
         postId,
         score: currentSnapshot?.score,
@@ -1967,6 +2091,17 @@ scheduledJobs.post('/check-watched-post', async (c) => {
     }
 
     return c.json<TaskResponse>({}, 200);
+  } catch (err: unknown) {
+    const requeued = await handleFailedRun({
+      postId,
+      executionLock,
+      data: task.data ?? { postId },
+    });
+    if (requeued) {
+      logError('Scheduled run failed and was requeued.', { postId }, err);
+      return c.json<TaskResponse>({}, 200);
+    }
+    throw err;
   } finally {
     logInfo('Execution lock retained until expiration for ownership safety.', {
       postId,

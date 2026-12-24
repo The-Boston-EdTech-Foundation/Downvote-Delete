@@ -291,30 +291,42 @@ function validateTrackedPost(raw: unknown): string | undefined {
       'actionReason',
       'actionRecoveryJobId',
       'actionRecoveryRunToken',
-      'actionErrorMessage',
-      'postLockErrorMessage',
-      'postUnlockErrorMessage',
-      'removalNoteErrorMessage',
-      'lastAuthenticatedRatioError',
       'lastAuthenticatedRatioRawName',
       'lastAuthenticatedRatioRawId',
       'lastRawRatioPercent',
       'stopReason',
-      'errorMessage',
       'privateMessageSkippedReason',
-      'privateMessageErrorMessage',
       'removalCommentId',
       'removalCommentSkippedReason',
-      'removalCommentErrorMessage',
-      'removalCommentStyleErrorMessage',
       'recoveryReason',
       'modmailSkippedReason',
-      'modmailErrorMessage',
     ],
     isNonEmptyString
   );
   if (invalidString) {
     return `invalid_${invalidString}`;
+  }
+
+  // Thrown errors can have an empty message. That must not make the record
+  // malformed, because malformed records are deleted.
+  const invalidMessage = invalidOptional(
+    raw,
+    [
+      'actionErrorMessage',
+      'postLockErrorMessage',
+      'postUnlockErrorMessage',
+      'removalNoteErrorMessage',
+      'lastAuthenticatedRatioError',
+      'errorMessage',
+      'privateMessageErrorMessage',
+      'removalCommentErrorMessage',
+      'removalCommentStyleErrorMessage',
+      'modmailErrorMessage',
+    ],
+    (value) => typeof value === 'string'
+  );
+  if (invalidMessage) {
+    return `invalid_${invalidMessage}`;
   }
 
   const invalidNumber = invalidOptional(
